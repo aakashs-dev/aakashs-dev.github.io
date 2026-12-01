@@ -2,14 +2,16 @@
  * Cloudflare Worker collector for aakashs-dev.github.io (Option B).
  *
  * Resolves coarse geo (city, region, country, timezone) and network org
- * (ASN, asOrganization) at the Cloudflare edge from `request.cf`, computes a
- * non-reversible daily-salted hash for daily unique-visitor counts, and
- * discards the raw IP address without ever storing or logging it.
+ * (ASN, asOrganization) at the Cloudflare edge from `request.cf`, and counts
+ * daily unique visitors with a pseudonymous hash of IP and User-Agent under a
+ * random salt that KV deletes when the UTC day ends. The raw IP address is
+ * never stored or logged.
  */
 
 export interface KvNamespaceLike {
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
   get<T = unknown>(key: string, type: 'json'): Promise<T | null>;
+  get(key: string, type: 'text'): Promise<string | null>;
   list(options?: {
     prefix?: string;
     cursor?: string;
@@ -21,7 +23,6 @@ export interface Env {
   TELEMETRY_KV: KvNamespaceLike;
   ALLOWED_ORIGIN: string;
   STATS_TOKEN: string;
-  HASH_SALT?: string;
 }
 
 interface IncomingEvent {
@@ -64,8 +65,12 @@ const MAX_BODY_BYTES = 8_192;
 const MAX_EVENTS_PER_BATCH = 25;
 const KV_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days auto-expiry
 const ALLOWED_TYPES = new Set(['page_view', 'section_click', 'dossier_open', 'web_vital']);
+const ALLOWED_VIEWPORTS = new Set(['mobile', 'tablet', 'desktop', 'ultrawide']);
 // Records written before the rename to 'section_click' (December 2026) carry 'section_view' until they expire.
 const LEGACY_SECTION_TYPE = 'section_view';
+const SALT_CACHE_MS = 5 * 60 * 1000;
+const RATE_WINDOW_MS = 60_000;
+const RATE_LIMIT_PER_WINDOW = 10;
 const BOT_PATTERN = /bot|crawler|spider|slurp|headless|lighthouse|pingdom|uptime|curl|wget|python-requests/i;
 
 function corsHeaders(origin: string, allowedOrigin: string): HeadersInit {
@@ -98,6 +103,69 @@ function parseOs(ua: string): string {
   return 'Other';
 }
 
+function randomHex(bytes: number): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/** Seconds from `now` until the next UTC midnight, plus one minute, so KV's 60-second minimum always holds. */
+export function secondsUntilDayEnds(now: Date): number {
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  return Math.ceil((next - now.getTime()) / 1000) + 60;
+}
+
+let cachedSalt: { day: string; value: string; fetchedAt: number } | null = null;
+
+/**
+ * The salt for one UTC day: random, and kept in KV only until that day ends, so a past day's
+ * hashes cannot be recomputed afterwards. Each isolate re-reads it every few minutes, so two
+ * isolates that both created a salt at the start of a day settle on the one KV kept; until
+ * they do, one visitor can be counted twice.
+ */
+export async function saltForDay(day: string, now: Date, kv: KvNamespaceLike): Promise<string> {
+  if (cachedSalt && cachedSalt.day === day && now.getTime() - cachedSalt.fetchedAt < SALT_CACHE_MS) {
+    return cachedSalt.value;
+  }
+  const key = `salt:${day}`;
+  let value = await kv.get(key, 'text');
+  if (!value) {
+    value = randomHex(32);
+    await kv.put(key, value, { expirationTtl: secondsUntilDayEnds(now) });
+  }
+  cachedSalt = { day, value, fetchedAt: now.getTime() };
+  return value;
+}
+
+export function resetSaltCacheForTests(): void {
+  cachedSalt = null;
+}
+
+/**
+ * A fixed-window counter per key, held in one isolate's memory. It is approximate: each
+ * Cloudflare location runs its own isolates, so a sender spread across locations gets more.
+ * It stops one script in one place from using up the plan's daily KV write allowance.
+ */
+export function createRateLimiter(limit: number, windowMs: number): (key: string, nowMs: number) => boolean {
+  const windows = new Map<string, { start: number; count: number }>();
+  return (key, nowMs) => {
+    if (windows.size > 10_000) windows.clear();
+    const w = windows.get(key);
+    if (!w || nowMs - w.start >= windowMs) {
+      windows.set(key, { start: nowMs, count: 1 });
+      return true;
+    }
+    w.count++;
+    return w.count <= limit;
+  };
+}
+
+let allowWrite = createRateLimiter(RATE_LIMIT_PER_WINDOW, RATE_WINDOW_MS);
+
+export function resetRateLimiterForTests(): void {
+  allowWrite = createRateLimiter(RATE_LIMIT_PER_WINDOW, RATE_WINDOW_MS);
+}
+
 async function dailyVisitorHash(day: string, ip: string, ua: string, salt: string): Promise<string> {
   const data = new TextEncoder().encode(`${day}:${salt}:${ip}:${ua}`);
   const digest = await crypto.subtle.digest('SHA-256', data);
@@ -125,7 +193,7 @@ async function isAuthorized(authHeader: string | null, expectedToken: string | u
   return diff === 0;
 }
 
-function sanitiseEvents(raw: unknown): IncomingEvent[] {
+export function sanitiseEvents(raw: unknown): IncomingEvent[] {
   if (!Array.isArray(raw)) return [];
   const out: IncomingEvent[] = [];
   for (const item of raw.slice(0, MAX_EVENTS_PER_BATCH)) {
@@ -138,7 +206,9 @@ function sanitiseEvents(raw: unknown): IncomingEvent[] {
       path: typeof e['path'] === 'string' ? e['path'].split('?')[0].slice(0, 120) : '/',
       ...(typeof e['target'] === 'string' ? { target: e['target'].slice(0, 80) } : {}),
       ...(typeof e['value'] === 'number' && Number.isFinite(e['value']) ? { value: e['value'] } : {}),
-      ...(typeof e['viewport'] === 'string' ? { viewport: e['viewport'] as IncomingEvent['viewport'] } : {}),
+      ...(typeof e['viewport'] === 'string' && ALLOWED_VIEWPORTS.has(e['viewport'])
+        ? { viewport: e['viewport'] as IncomingEvent['viewport'] }
+        : {}),
       ...(typeof e['referrerHost'] === 'string' ? { referrerHost: e['referrerHost'].slice(0, 120) } : {}),
       ...(e['colorScheme'] === 'light' || e['colorScheme'] === 'dark' ? { colorScheme: e['colorScheme'] } : {}),
       ...(typeof e['tz'] === 'string' ? { tz: e['tz'].slice(0, 64) } : {}),
@@ -167,7 +237,11 @@ function median(values: number[]): number | null {
 
 async function handleCollect(request: Request, env: Env, origin: string): Promise<Response> {
   const headers = corsHeaders(origin, env.ALLOWED_ORIGIN);
-  if (origin && origin !== env.ALLOWED_ORIGIN) {
+  // Browsers send Origin on every cross-origin POST, sendBeacon included, so a request without
+  // it did not come from the site (Fetch Standard, "append a request `Origin` header":
+  // https://fetch.spec.whatwg.org/#append-a-request-origin-header). A script can still set the
+  // header itself; the rate limit below is the second check.
+  if (origin !== env.ALLOWED_ORIGIN) {
     return new Response('Forbidden origin', { status: 403, headers });
   }
 
@@ -195,10 +269,19 @@ async function handleCollect(request: Request, env: Env, origin: string): Promis
 
   const now = new Date();
   const day = now.toISOString().slice(0, 10);
-  // Raw IP is used transiently in-memory only to compute a daily-rotated non-reversible hash,
-  // then immediately discarded — never stored in KV or written to logs.
+  // The raw IP is used only in memory, to compute the day's visitor hash; it is never stored in
+  // KV or written to logs.
   const transientIp = request.headers.get('CF-Connecting-IP') ?? 'unknown';
-  const visitorHash = await dailyVisitorHash(day, transientIp, ua, env.HASH_SALT ?? 'default-daily-salt');
+  let visitorHash: string;
+  try {
+    const salt = await saltForDay(day, now, env.TELEMETRY_KV);
+    visitorHash = await dailyVisitorHash(day, transientIp, ua, salt);
+  } catch {
+    return new Response(null, { status: 503, headers });
+  }
+  if (!allowWrite(visitorHash, now.getTime())) {
+    return new Response(null, { status: 429, headers });
+  }
 
   const cf = ((request as Request & { cf?: CfProperties }).cf ?? {}) as CfProperties;
   const record: StoredRecord = {
@@ -218,7 +301,12 @@ async function handleCollect(request: Request, env: Env, origin: string): Promis
 
   const suffix = crypto.randomUUID().slice(0, 8);
   const key = `evt:${day}:${now.getTime()}:${suffix}`;
-  await env.TELEMETRY_KV.put(key, JSON.stringify(record), { expirationTtl: KV_TTL_SECONDS });
+  try {
+    await env.TELEMETRY_KV.put(key, JSON.stringify(record), { expirationTtl: KV_TTL_SECONDS });
+  } catch {
+    // KV refuses writes once the plan's daily allowance is used up.
+    return new Response(null, { status: 503, headers });
+  }
 
   return new Response(null, { status: 204, headers });
 }
@@ -330,20 +418,20 @@ async function handleStats(request: Request, env: Env, origin: string): Promise<
   return new Response(JSON.stringify(summary, null, 2), { status: 200, headers });
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const origin = request.headers.get('Origin') ?? '';
+export async function handleRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const origin = request.headers.get('Origin') ?? '';
 
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: corsHeaders(origin, env.ALLOWED_ORIGIN) });
-    }
-    if ((url.pathname === '/v1/events' || url.pathname === '/collect') && request.method === 'POST') {
-      return handleCollect(request, env, origin);
-    }
-    if (url.pathname === '/stats' && request.method === 'GET') {
-      return handleStats(request, env, origin);
-    }
-    return new Response('Not found', { status: 404 });
-  },
-};
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: corsHeaders(origin, env.ALLOWED_ORIGIN) });
+  }
+  if ((url.pathname === '/v1/events' || url.pathname === '/collect') && request.method === 'POST') {
+    return handleCollect(request, env, origin);
+  }
+  if (url.pathname === '/stats' && request.method === 'GET') {
+    return handleStats(request, env, origin);
+  }
+  return new Response('Not found', { status: 404 });
+}
+
+export default { fetch: handleRequest };
