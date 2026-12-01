@@ -54,6 +54,6 @@ export class Home {
   }
 
   onHeroCtaClick(sectionId: string): void {
-    this.telemetry.track('section_view', sectionId);
+    this.telemetry.track('section_click', sectionId);
   }
 }

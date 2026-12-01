@@ -25,7 +25,7 @@ export interface Env {
 }
 
 interface IncomingEvent {
-  type: 'page_view' | 'section_view' | 'dossier_open' | 'web_vital';
+  type: 'page_view' | 'section_click' | 'dossier_open' | 'web_vital';
   ts: string;
   path: string;
   target?: string;
@@ -63,7 +63,9 @@ interface CfProperties {
 const MAX_BODY_BYTES = 8_192;
 const MAX_EVENTS_PER_BATCH = 25;
 const KV_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days auto-expiry
-const ALLOWED_TYPES = new Set(['page_view', 'section_view', 'dossier_open', 'web_vital']);
+const ALLOWED_TYPES = new Set(['page_view', 'section_click', 'dossier_open', 'web_vital']);
+// Records written before the rename to 'section_click' (December 2026) carry 'section_view' until they expire.
+const LEGACY_SECTION_TYPE = 'section_view';
 const BOT_PATTERN = /bot|crawler|spider|slurp|headless|lighthouse|pingdom|uptime|curl|wget|python-requests/i;
 
 function corsHeaders(origin: string, allowedOrigin: string): HeadersInit {
@@ -284,7 +286,7 @@ async function handleStats(request: Request, env: Env, origin: string): Promise<
         increment(byOs, r.os);
       } else if (ev.type === 'dossier_open' && ev.target) {
         increment(byDossier, ev.target);
-      } else if (ev.type === 'section_view' && ev.target) {
+      } else if ((ev.type === 'section_click' || (ev.type as string) === LEGACY_SECTION_TYPE) && ev.target) {
         increment(bySection, ev.target);
       } else if (ev.type === 'web_vital' && typeof ev.value === 'number') {
         if (ev.target === 'LCP') lcpSamples.push(ev.value);

@@ -7,7 +7,7 @@ A lightweight, cookieless Cloudflare Worker collector for `aakashs-dev.github.io
 - **Recorded (auto-expires after 90 days):**
   - Timestamp, route path (query/hash stripped), referrer hostname, coarse viewport bucket (`mobile` / `tablet` / `desktop` / `ultrawide`), light/dark scheme, browser & OS family.
   - Edge-resolved location (`city`, `region`, `country`, `timezone`) and network (`asn`, `asOrganization`) from Cloudflare `request.cf`.
-  - Interaction events (`section_view`, `dossier_open`) and field Core Web Vitals (`LCP`, `CLS`).
+  - Interaction events (`section_click` for nav and hero links, `dossier_open`) and field Core Web Vitals (`LCP`, `CLS`).
   - A daily-rotated, non-reversible 12-hex SHA-256 hash for unique daily visitor counts.
 - **Never stored:** raw visitor IP addresses, cookies, cross-day user IDs, form inputs, query strings or personal identifiers. Honours `navigator.globalPrivacyControl`.
 

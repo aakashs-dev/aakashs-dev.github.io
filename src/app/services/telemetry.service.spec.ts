@@ -76,7 +76,7 @@ describe('TelemetryService', () => {
     expect(JSON.parse(calls[0].body as string).events[0].type).toBe('page_view');
 
     service.track('dossier_open', 'the-numbers-game');
-    service.track('section_view', 'portfolio');
+    service.track('section_click', 'portfolio');
     service.flush();
     expect(calls.length).toBe(2);
   });
