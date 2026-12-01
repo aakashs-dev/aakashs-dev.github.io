@@ -13,7 +13,7 @@ import { nowOf, RoadmapProject, STATE_TEXT } from './projects.model';
 })
 export class Projects {
   private readonly telemetry = inject(TelemetryService);
-  readonly statusDate = 'November 2026';
+  readonly statusDate = 'December 2026';
   readonly stateText = STATE_TEXT;
   readonly now = nowOf;
 
