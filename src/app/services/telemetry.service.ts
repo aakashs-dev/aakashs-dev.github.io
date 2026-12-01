@@ -3,7 +3,7 @@ import { Injectable, OnDestroy, PLATFORM_ID, inject } from '@angular/core';
 import { TELEMETRY_CONFIG } from '../telemetry.config';
 
 export type ViewportClass = 'mobile' | 'tablet' | 'desktop' | 'ultrawide';
-export type TelemetryEventType = 'page_view' | 'section_view' | 'dossier_open' | 'web_vital';
+export type TelemetryEventType = 'page_view' | 'section_click' | 'dossier_open' | 'web_vital';
 
 export interface TelemetryEvent {
   readonly type: TelemetryEventType;

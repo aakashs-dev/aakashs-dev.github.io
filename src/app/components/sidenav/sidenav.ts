@@ -130,7 +130,7 @@ export class Sidenav implements AfterViewInit, OnDestroy {
       this.closeDrawer();
     }
     this.activeSection.set(sectionId);
-    this.telemetry.track('section_view', sectionId);
+    this.telemetry.track('section_click', sectionId);
 
     if (!this.isBrowser) return;
     const element = this.document.getElementById(sectionId);
